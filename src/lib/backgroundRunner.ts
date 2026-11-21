@@ -1,5 +1,39 @@
 import { ScanProject, PipelineLog, saveProject } from './projectStore';
 import { createCalibrationPrismGeometry, geometryToBinaryStl, getGeometryMetrics } from '../utils/stlGenerators';
+import { loadGeometryFromBuffer } from './mlpLoader';
+
+export const WORKER_URL_STORAGE_KEY = 'loom_worker_url';
+
+export function normalizeWorkerUrl(rawUrl: string): string {
+  return rawUrl.trim().replace(/\/+$/, '');
+}
+
+export function getStoredWorkerUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return normalizeWorkerUrl(window.localStorage.getItem(WORKER_URL_STORAGE_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+export async function probeWorkerHealth(rawUrl: string): Promise<boolean> {
+  const url = normalizeWorkerUrl(rawUrl);
+  if (!url) return false;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${url}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
 
 export interface StageDefinition {
   id: string;
@@ -70,8 +104,32 @@ export const PIPELINE_STAGES: StageDefinition[] = [
 
 type ProgressListener = (project: ScanProject) => void;
 
+function formatTimestamp(): string {
+  const now = new Date();
+  return now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0');
+}
+
+function inferStageFromText(text: string): { index: number; name: string } | null {
+  const upper = text.toUpperCase();
+  for (const stg of PIPELINE_STAGES) {
+    if (upper.includes(stg.name)) {
+      return { index: stg.index, name: stg.name };
+    }
+  }
+  if (upper.includes('KEYFRAME') || upper.includes('FRAME')) return { index: 1, name: 'KEYFRAME_SELECTION' };
+  if (upper.includes('FEATURE') || upper.includes('SIFT')) return { index: 2, name: 'FEATURE_EXTRACTION' };
+  if (upper.includes('SPARSE') || upper.includes('SFM') || upper.includes('MAPPER')) return { index: 3, name: 'SPARSE_RECONSTRUCTION' };
+  if (upper.includes('DENSE') || upper.includes('MVS') || upper.includes('PATCHMATCH')) return { index: 4, name: 'DENSE_MVS' };
+  if (upper.includes('POISSON') || upper.includes('SURFACE') || upper.includes('MESH')) return { index: 5, name: 'SURFACE_POISSON' };
+  if (upper.includes('MANIFOLD') || upper.includes('WATERTIGHT') || upper.includes('REPAIR')) return { index: 6, name: 'WATERTIGHT_MANIFOLD' };
+  if (upper.includes('SCALE') || upper.includes('METRIC')) return { index: 7, name: 'METRIC_SCALING' };
+  if (upper.includes('STL') || upper.includes('EXPORT')) return { index: 8, name: 'BINARY_STL_EXPORT' };
+  return null;
+}
+
 class BackgroundRunnerService {
   private activeJobs = new Map<string, boolean>();
+  private eventSources = new Map<string, EventSource>();
   private listeners = new Map<string, Set<ProgressListener>>();
 
   public isRunning(projectId: string): boolean {
@@ -93,7 +151,7 @@ class BackgroundRunnerService {
     if (subs) {
       subs.forEach((cb) => {
         try {
-          cb(project);
+          cb({ ...project });
         } catch (err) {
           console.error('[backgroundRunner] Listener error:', err);
         }
@@ -103,12 +161,265 @@ class BackgroundRunnerService {
 
   public cancel(projectId: string) {
     this.activeJobs.set(projectId, false);
+    const es = this.eventSources.get(projectId);
+    if (es) {
+      es.close();
+      this.eventSources.delete(projectId);
+    }
   }
 
   /**
-   * Starts non-blocking 8-stage photogrammetry execution for a project.
+   * Starts non-blocking photogrammetry execution for a project.
+   * Uses live FastAPI + SSE GPU worker when `loom_worker_url` is configured,
+   * falling back automatically to client-side 8-stage simulation when empty.
    */
-  public async startJob(initialProject: ScanProject): Promise<ScanProject> {
+  public async startJob(
+    initialProject: ScanProject,
+    options?: { targetLengthMm?: number }
+  ): Promise<ScanProject> {
+    const workerUrl = getStoredWorkerUrl();
+    if (workerUrl && initialProject.videoBlob) {
+      return this.runLiveWorkerJob(workerUrl, initialProject, options?.targetLengthMm ?? 200);
+    }
+    return this.runSimulatedJob(initialProject);
+  }
+
+  /**
+   * Live FastAPI + SSE reconstruction bridge:
+   * 1. POST ${url}/api/reconstruct (FormData: file, target_length_mm, turbo=true)
+   * 2. EventSource GET ${url}/api/jobs/${job_id}/stream
+   * 3. On `event: done`, GET ${url}/api/jobs/${job_id}/stl -> IndexedDB
+   */
+  private async runLiveWorkerJob(
+    workerUrl: string,
+    initialProject: ScanProject,
+    targetLengthMm: number
+  ): Promise<ScanProject> {
+    const projectId = initialProject.id;
+    this.activeJobs.set(projectId, true);
+
+    const project: ScanProject = {
+      ...initialProject,
+      status: 'RUNNING',
+      progressPercent: 2,
+      currentStageIndex: 1,
+      currentStageName: 'KEYFRAME_SELECTION',
+      logs: [...(initialProject.logs || [])],
+    };
+
+    const addLog = (
+      stage: string,
+      message: string,
+      level: 'info' | 'warn' | 'error' | 'success' = 'info'
+    ) => {
+      const entry: PipelineLog = {
+        timestamp: formatTimestamp(),
+        stage,
+        message,
+        level,
+      };
+      project.logs = [...(project.logs || []), entry];
+      this.notify(project);
+    };
+
+    addLog('GPU_WORKER', `Uploading video payload to ${workerUrl}/api/reconstruct (target=${targetLengthMm}mm, turbo=true)...`, 'info');
+    await saveProject(project);
+
+    let jobId = '';
+    try {
+      const formData = new FormData();
+      formData.append('file', initialProject.videoBlob!, initialProject.name);
+      formData.append('target_length_mm', String(targetLengthMm));
+      formData.append('turbo', 'true');
+
+      const uploadRes = await fetch(`${workerUrl}/api/reconstruct`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => uploadRes.statusText);
+        throw new Error(`HTTP ${uploadRes.status}: ${errText}`);
+      }
+
+      const payload = (await uploadRes.json()) as { job_id?: string; id?: string };
+      jobId = payload.job_id || payload.id || '';
+      if (!jobId) {
+        throw new Error('Worker response missing job_id.');
+      }
+
+      addLog('GPU_WORKER', `Job accepted by remote worker: job_id=${jobId}. Subscribing to SSE stream...`, 'success');
+      project.progressPercent = 5;
+      await saveProject(project);
+      this.notify(project);
+    } catch (err: unknown) {
+      const error = err as Error;
+      addLog('GPU_WORKER', `Upload failed: ${error.message}`, 'error');
+      project.status = 'FAILED';
+      this.activeJobs.delete(projectId);
+      await saveProject(project);
+      this.notify(project);
+      return project;
+    }
+
+    return new Promise<ScanProject>((resolve) => {
+      const streamUrl = `${workerUrl}/api/jobs/${encodeURIComponent(jobId)}/stream`;
+      const es = new EventSource(streamUrl);
+      this.eventSources.set(projectId, es);
+
+      let finished = false;
+
+      const finishAndCleanup = async () => {
+        if (finished) return;
+        finished = true;
+        es.close();
+        this.eventSources.delete(projectId);
+        this.activeJobs.delete(projectId);
+        await saveProject(project);
+        this.notify(project);
+        resolve(project);
+      };
+
+      const handleLogPayload = (rawData: string) => {
+        if (!this.activeJobs.get(projectId)) {
+          addLog('ABORT', 'Reconstruction pipeline canceled by user operator.', 'warn');
+          project.status = 'FAILED';
+          void finishAndCleanup();
+          return;
+        }
+
+        let message = rawData;
+        let stageName = project.currentStageName || 'GPU_WORKER';
+        let level: PipelineLog['level'] = 'info';
+
+        try {
+          const parsed = JSON.parse(rawData) as {
+            message?: string;
+            line?: string;
+            log?: string;
+            stage?: string;
+            currentStage?: string;
+            progress?: number;
+            percent?: number;
+            level?: string;
+          };
+
+          message = parsed.message || parsed.line || parsed.log || rawData;
+          if (parsed.stage || parsed.currentStage) {
+            stageName = parsed.stage || parsed.currentStage || stageName;
+          }
+          if (typeof parsed.progress === 'number') {
+            project.progressPercent = Math.min(99, Math.max(project.progressPercent || 0, Math.round(parsed.progress)));
+          } else if (typeof parsed.percent === 'number') {
+            project.progressPercent = Math.min(99, Math.max(project.progressPercent || 0, Math.round(parsed.percent)));
+          }
+          if (parsed.level === 'warn' || parsed.level === 'error' || parsed.level === 'success' || parsed.level === 'info') {
+            level = parsed.level;
+          }
+        } catch {
+          // Plain text SSE log line
+        }
+
+        const inferred = inferStageFromText(`${stageName} ${message}`);
+        if (inferred) {
+          project.currentStageIndex = inferred.index;
+          project.currentStageName = inferred.name;
+          if (!project.progressPercent || project.progressPercent < Math.round(((inferred.index - 1) / 8) * 100)) {
+            project.progressPercent = Math.round(((inferred.index - 1) / 8) * 100);
+          }
+        } else {
+          project.currentStageName = stageName;
+        }
+
+        addLog(project.currentStageName || 'GPU_WORKER', message, level);
+      };
+
+      es.addEventListener('log', (evt) => {
+        handleLogPayload((evt as MessageEvent).data);
+      });
+
+      es.addEventListener('progress', (evt) => {
+        handleLogPayload((evt as MessageEvent).data);
+      });
+
+      es.onmessage = (evt) => {
+        if (evt.data) {
+          handleLogPayload(evt.data);
+        }
+      };
+
+      es.addEventListener('done', async (evt) => {
+        if (finished) return;
+        const doneData = (evt as MessageEvent).data;
+        if (doneData) {
+          addLog('BINARY_STL_EXPORT', `Worker signaled completion. Fetching binary STL artifact...`, 'info');
+        }
+
+        es.close();
+        this.eventSources.delete(projectId);
+
+        try {
+          const stlRes = await fetch(`${workerUrl}/api/jobs/${encodeURIComponent(jobId)}/stl`, {
+            method: 'GET',
+          });
+
+          if (!stlRes.ok) {
+            throw new Error(`Failed to fetch STL (HTTP ${stlRes.status})`);
+          }
+
+          const stlBuffer = await stlRes.arrayBuffer();
+          const stlName = `${project.name.replace(/\.[^/.]+$/, '')}_reconstructed.stl`;
+          const geom = loadGeometryFromBuffer(stlName, stlBuffer);
+          const metrics = getGeometryMetrics(geom);
+
+          project.status = 'COMPLETED';
+          project.progressPercent = 100;
+          project.currentStageIndex = 8;
+          project.currentStageName = 'BINARY_STL_EXPORT';
+          project.fileSize = stlBuffer.byteLength;
+          project.metrics = {
+            triangles: metrics.triangles,
+            dimensionsMm: metrics.dimensionsMm,
+            volumeCm3: metrics.volumeCm3,
+            layerCount: 1,
+          };
+          project.meshAssets = {
+            primaryFilename: stlName,
+            format: 'stl',
+            files: [{ name: stlName, buffer: stlBuffer }],
+          };
+
+          addLog(
+            'BINARY_STL_EXPORT',
+            `Binary STL downloaded & saved (${metrics.triangles.toLocaleString()} tris, ${metrics.dimensionsMm[0]} × ${metrics.dimensionsMm[1]} × ${metrics.dimensionsMm[2]} mm).`,
+            'success'
+          );
+        } catch (err: unknown) {
+          const error = err as Error;
+          addLog('BINARY_STL_EXPORT', `STL fetch error: ${error.message}`, 'error');
+          project.status = 'FAILED';
+        }
+
+        await finishAndCleanup();
+      });
+
+      es.addEventListener('error', (evt) => {
+        if (finished) return;
+        const raw = (evt as MessageEvent).data;
+        const errMsg = typeof raw === 'string' && raw.length > 0
+          ? raw
+          : 'SSE stream disconnected or worker reported an error.';
+        addLog('GPU_WORKER', errMsg, 'error');
+        project.status = 'FAILED';
+        void finishAndCleanup();
+      });
+    });
+  }
+
+  /**
+   * Automatic fallback: client-side 8-stage deterministic simulation when `loom_worker_url` is empty.
+   */
+  private async runSimulatedJob(initialProject: ScanProject): Promise<ScanProject> {
     const projectId = initialProject.id;
     this.activeJobs.set(projectId, true);
 
@@ -122,17 +433,14 @@ class BackgroundRunnerService {
     };
 
     const addLog = (stage: string, message: string, level: 'info' | 'warn' | 'error' | 'success' = 'info') => {
-      const now = new Date();
-      const timestamp = now.toTimeString().split(' ')[0] + '.' + String(now.getMilliseconds()).padStart(3, '0');
-      const entry: PipelineLog = { timestamp, stage, message, level };
+      const entry: PipelineLog = { timestamp: formatTimestamp(), stage, message, level };
       project.logs = [...(project.logs || []), entry];
       this.notify(project);
     };
 
-    addLog('PIPELINE_INIT', `Photogrammetry pipeline initiated for project "${project.name}"`, 'info');
+    addLog('PIPELINE_INIT', `Standalone simulation initiated for project "${project.name}"`, 'info');
     await saveProject(project);
 
-    // Execute each stage sequentially with realistic non-blocking delays
     for (let i = 0; i < PIPELINE_STAGES.length; i++) {
       if (!this.activeJobs.get(projectId)) {
         addLog('ABORT', 'Reconstruction pipeline canceled by user operator.', 'warn');
@@ -145,12 +453,11 @@ class BackgroundRunnerService {
       const stage = PIPELINE_STAGES[i];
       project.currentStageIndex = i + 1;
       project.currentStageName = stage.name;
-      project.progressPercent = Math.round(((i) / PIPELINE_STAGES.length) * 100);
+      project.progressPercent = Math.round((i / PIPELINE_STAGES.length) * 100);
       this.notify(project);
 
       addLog(stage.name, `Entering stage ${i + 1}/8: ${stage.name} — ${stage.description}`, 'info');
 
-      // Realistic stage-specific log messages
       if (stage.name === 'KEYFRAME_SELECTION') {
         await new Promise((r) => setTimeout(r, 900));
         addLog(stage.name, 'Ingested 240 frames @ 1080p 30fps. Laplacian variance evaluated.', 'info');
@@ -185,7 +492,6 @@ class BackgroundRunnerService {
       await saveProject(project);
     }
 
-    // Pipeline Completed: Generate binary STL CAD asset
     try {
       const geom = createCalibrationPrismGeometry();
       const stlBuffer = geometryToBinaryStl(geom);
@@ -226,4 +532,3 @@ class BackgroundRunnerService {
 }
 
 export const backgroundRunner = new BackgroundRunnerService();
-

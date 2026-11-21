@@ -119,11 +119,33 @@ export function loadGeometryFromBuffer(filename: string, buffer: ArrayBuffer): T
   }
 
   if (lower.endsWith('.ply')) {
-    const loader = new PLYLoader();
-    const geom = loader.parse(buffer);
-    if (!geom.getAttribute('normal')) {
-      geom.computeVertexNormals();
+    const headerBytes = new Uint8Array(buffer, 0, Math.min(3, buffer.byteLength));
+    const isPlyMagic =
+      headerBytes.length === 3 &&
+      headerBytes[0] === 0x70 && // 'p'
+      headerBytes[1] === 0x6c && // 'l'
+      headerBytes[2] === 0x79;   // 'y'
+
+    if (isPlyMagic) {
+      try {
+        const loader = new PLYLoader();
+        const geom = loader.parse(buffer);
+        const pos = geom.getAttribute('position');
+        if (pos && pos.count > 0) {
+          if (!geom.getAttribute('normal')) {
+            geom.computeVertexNormals();
+          }
+          return geom;
+        }
+      } catch (err) {
+        console.warn('[mlpLoader] PLYLoader failed, falling back to STLLoader:', err);
+      }
     }
+
+    // Fallback to STLLoader (handles pre-seeded STL buffers referenced as .ply)
+    const stlLoader = new STLLoader();
+    const geom = stlLoader.parse(buffer);
+    geom.computeVertexNormals();
     return geom;
   }
 

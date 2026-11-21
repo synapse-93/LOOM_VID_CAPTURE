@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   QrCode,
   Copy,
@@ -10,6 +10,7 @@ import {
   Layers,
   Box,
   Camera,
+  Server,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {
@@ -18,7 +19,13 @@ import {
   saveProject,
   deleteProject,
 } from './lib/projectStore';
-import { backgroundRunner } from './lib/backgroundRunner';
+import {
+  backgroundRunner,
+  WORKER_URL_STORAGE_KEY,
+  normalizeWorkerUrl,
+  getStoredWorkerUrl,
+  probeWorkerHealth,
+} from './lib/backgroundRunner';
 import { FrameTelemetry } from './lib/cvGuidance';
 import { HistorySidebar } from './components/HistorySidebar';
 import { CaptureViewport } from './components/CaptureViewport';
@@ -42,12 +49,76 @@ export const App: React.FC = () => {
   const [liveTelemetry, setLiveTelemetry] = useState<FrameTelemetry | null>(null);
   const [orbitSectors, setOrbitSectors] = useState<number>(0);
 
+  // GPU Worker Bridge State (persisted in localStorage under `loom_worker_url`)
+  const [workerUrl, setWorkerUrl] = useState<string>(() => getStoredWorkerUrl());
+  const [workerDraftUrl, setWorkerDraftUrl] = useState<string>(() => getStoredWorkerUrl());
+  const [workerStatus, setWorkerStatus] = useState<'ONLINE' | 'PROBING' | 'STANDALONE'>('STANDALONE');
+  const [isWorkerPopoverOpen, setIsWorkerPopoverOpen] = useState(false);
+  const workerPopoverRef = useRef<HTMLDivElement>(null);
+
   // Drawers & Modals
   const [isSpecDrawerOpen, setIsSpecDrawerOpen] = useState(false);
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [currentUrl, setCurrentUrl] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+
+  // Probe GPU Worker health endpoint
+  const runHealthProbe = useCallback(async (urlToTest: string) => {
+    const clean = normalizeWorkerUrl(urlToTest);
+    if (!clean) {
+      setWorkerStatus('STANDALONE');
+      return;
+    }
+    setWorkerStatus('PROBING');
+    const ok = await probeWorkerHealth(clean);
+    setWorkerStatus(ok ? 'ONLINE' : 'STANDALONE');
+  }, []);
+
+  useEffect(() => {
+    if (workerUrl) {
+      void runHealthProbe(workerUrl);
+    }
+  }, [workerUrl, runHealthProbe]);
+
+  // Close worker popover when clicking outside
+  useEffect(() => {
+    if (!isWorkerPopoverOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (workerPopoverRef.current && !workerPopoverRef.current.contains(e.target as Node)) {
+        setIsWorkerPopoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isWorkerPopoverOpen]);
+
+  const handleSaveWorkerUrl = async () => {
+    const clean = normalizeWorkerUrl(workerDraftUrl);
+    setWorkerDraftUrl(clean);
+    setWorkerUrl(clean);
+    try {
+      if (clean) {
+        window.localStorage.setItem(WORKER_URL_STORAGE_KEY, clean);
+      } else {
+        window.localStorage.removeItem(WORKER_URL_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+    await runHealthProbe(clean);
+  };
+
+  const handleClearWorkerUrl = () => {
+    setWorkerDraftUrl('');
+    setWorkerUrl('');
+    setWorkerStatus('STANDALONE');
+    try {
+      window.localStorage.removeItem(WORKER_URL_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  };
 
   // 1. Initialize IndexedDB & Pre-Seeded Projects
   const loadDatabase = useCallback(async () => {
@@ -131,7 +202,7 @@ export const App: React.FC = () => {
     setSelectedProjectId(newProject.id);
     setMode('PIPELINE');
 
-    // Launch Background 8-Stage Reconstruction
+    // Launch Background 8-Stage Reconstruction (Live GPU Worker or Standalone Fallback)
     startBackgroundPipeline(newProject);
   };
 
@@ -145,6 +216,7 @@ export const App: React.FC = () => {
       sourceType: 'UPLOAD',
       status: 'QUEUED',
       fileSize: file.size,
+      videoBlob: file,
       progressPercent: 0,
       logs: [
         {
@@ -161,7 +233,7 @@ export const App: React.FC = () => {
     setSelectedProjectId(newProject.id);
     setMode('PIPELINE');
 
-    // Launch Background 8-Stage Reconstruction
+    // Launch Background 8-Stage Reconstruction (Live GPU Worker or Standalone Fallback)
     startBackgroundPipeline(newProject);
   };
 
@@ -177,6 +249,7 @@ export const App: React.FC = () => {
 
   // 6. Execute Background Reconstruction Job
   const startBackgroundPipeline = (project: ScanProject) => {
+    const isLiveWorker = Boolean(getStoredWorkerUrl() && project.videoBlob);
     setActiveJob({ id: project.id, stageName: 'KEYFRAME_SELECTION', percent: 0 });
 
     const unsubscribe = backgroundRunner.subscribe(project.id, (updated) => {
@@ -190,10 +263,14 @@ export const App: React.FC = () => {
       if (updated.status === 'COMPLETED' || updated.status === 'FAILED') {
         setActiveJob(null);
         unsubscribe();
+        if (updated.status === 'COMPLETED' && isLiveWorker) {
+          setSelectedProjectId(updated.id);
+          setMode('3D VIEWER');
+        }
       }
     });
 
-    backgroundRunner.startJob(project);
+    void backgroundRunner.startJob(project);
   };
 
   // 7. Delete Project
@@ -272,7 +349,7 @@ export const App: React.FC = () => {
           </button>
         </nav>
 
-        {/* Right: Active Job Indicator & Spec / QR Buttons */}
+        {/* Right: Active Job Indicator, GPU Worker Popover, Spec & QR Buttons */}
         <div className="flex items-center gap-2">
           {/* Background Running Job Status Pill */}
           {activeJob && (
@@ -284,6 +361,84 @@ export const App: React.FC = () => {
               <span className="tabular-nums">({activeJob.percent}%)</span>
             </div>
           )}
+
+          {/* GPU WORKER Status & URL Popover */}
+          <div className="relative" ref={workerPopoverRef}>
+            <button
+              onClick={() => setIsWorkerPopoverOpen((prev) => !prev)}
+              className="border border-[#262930] rounded px-2.5 py-1 font-mono text-xs bg-[#0C0D0F] hover:bg-[#1A1D21] transition flex items-center gap-1.5"
+              title="Configure Remote FastAPI GPU Worker URL"
+            >
+              <Server className="w-3.5 h-3.5 text-[#8A909E]" />
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  workerStatus === 'ONLINE'
+                    ? 'bg-[#10B981]'
+                    : workerStatus === 'PROBING'
+                    ? 'bg-[#F59E0B] animate-pulse'
+                    : 'bg-[#8A909E]'
+                }`}
+              />
+              <span
+                className={`font-semibold text-[11px] ${
+                  workerStatus === 'ONLINE' ? 'text-[#10B981]' : 'text-[#8A909E]'
+                }`}
+              >
+                {workerStatus === 'ONLINE'
+                  ? 'GPU ONLINE'
+                  : workerStatus === 'PROBING'
+                  ? 'PROBING...'
+                  : 'STANDALONE'}
+              </span>
+            </button>
+
+            {isWorkerPopoverOpen && (
+              <div className="absolute right-0 mt-2 w-80 bg-[#131518] border border-[#262930] rounded-md p-3.5 z-50 font-mono text-xs">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[11px] font-semibold text-[#ECEEF2] uppercase tracking-wider">
+                    GPU WORKER BRIDGE
+                  </span>
+                  <span
+                    className={`text-[10px] font-semibold ${
+                      workerStatus === 'ONLINE' ? 'text-[#10B981]' : 'text-[#8A909E]'
+                    }`}
+                  >
+                    {workerStatus === 'ONLINE' ? 'GPU ONLINE' : 'STANDALONE'}
+                  </span>
+                </div>
+
+                <p className="text-[10px] text-[#8A909E] mb-2.5 leading-relaxed">
+                  Enter your FastAPI LOOM worker endpoint (e.g. Cloudflare Tunnel or LAN IP). Leave blank for client-side simulation.
+                </p>
+
+                <input
+                  type="url"
+                  value={workerDraftUrl}
+                  onChange={(e) => setWorkerDraftUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSaveWorkerUrl();
+                  }}
+                  placeholder="https://worker.example.com"
+                  className="w-full bg-[#0C0D0F] border border-[#262930] rounded px-2.5 py-1.5 text-xs text-[#ECEEF2] placeholder-[#8A909E]/60 focus:outline-none focus:border-[#ECEEF2] mb-2.5 select-text"
+                />
+
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    onClick={handleClearWorkerUrl}
+                    className="px-2.5 py-1 rounded border border-[#262930] bg-[#0C0D0F] text-[#8A909E] hover:text-[#ECEEF2] hover:bg-[#1A1D21] text-[11px] transition"
+                  >
+                    CLEAR
+                  </button>
+                  <button
+                    onClick={() => void handleSaveWorkerUrl()}
+                    className="flex-1 py-1 rounded bg-[#ECEEF2] text-[#0C0D0F] font-semibold hover:bg-white text-[11px] transition"
+                  >
+                    CONNECT &amp; PROBE /health
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Pipeline Spec Slide-Over Button */}
           <button
