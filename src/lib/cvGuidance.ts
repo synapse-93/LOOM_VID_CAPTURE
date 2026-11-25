@@ -177,23 +177,23 @@ export class OpticalAnalyzer {
 
     if (isBlurry || isMotionSpikeWithBlur) {
       status = 'MOTION_BLUR';
-      bannerText = '[SLOW DOWN — BLUR]';
+      bannerText = 'SLOW DOWN — MOTION BLUR';
       statusColor = '#EF4444';
     } else if (isTooFast) {
       status = 'TOO_FAST';
-      bannerText = '[MOTION BLUR — SLOW ORBIT]';
+      bannerText = 'SLOW DOWN — MOTION BLUR';
       statusColor = '#F59E0B';
     } else if (hasLowTexture) {
       status = 'LOW_TEXTURE';
-      bannerText = '[LOW TEXTURE — ADD PATTERNED MAT]';
+      bannerText = 'LOW TEXTURE — ADD PRINTED SHEET';
       statusColor = '#F59E0B';
     } else if (hasGlare) {
       status = 'GLARE';
-      bannerText = '[GLARE — ADJUST ANGLE]';
+      bannerText = 'SPECULAR GLARE — ADJUST ANGLE';
       statusColor = '#F59E0B';
     } else {
       status = 'OPTIMAL';
-      bannerText = '[OPTICAL LOCK]';
+      bannerText = 'OPTICAL LOCK — STEADY ORBIT';
       statusColor = '#10B981';
     }
 
