@@ -38,6 +38,13 @@
   padding-right: env(safe-area-inset-right);
 }
 
+/* Precision CAD blueprint grid using subtle 1px #171A1F SVG tile (zero CSS gradients) */
+.cad-grid-bg {
+  background-color: #0C0D0F;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M 24 0 L 0 0 0 24' fill='none' stroke='%23171A1F' stroke-width='1'/%3E%3C/svg%3E");
+  background-size: 24px 24px;
+}
+
 /* Strict flat industrial scrollbars */
 ::-webkit-scrollbar {
   width: 4px;
@@ -54,5 +61,5 @@
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #363B45;
+  background: #3B404C;
 }

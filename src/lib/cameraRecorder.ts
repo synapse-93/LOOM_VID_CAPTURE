@@ -1,5 +1,5 @@
 export type FacingMode = 'environment' | 'user';
-export type BitrateMbps = 6 | 10;
+export type BitrateMbps = 6 | 8 | 10;
 export type RamWarningLevel = 'NONE' | 'HIGH' | 'CRITICAL';
 
 export interface HardwareCapabilities {
@@ -406,7 +406,7 @@ export class CameraRecorderService {
   }
 
   /**
-   * Starts unlimited manual recording at 6 Mbps or 10 Mbps with 1000ms chunk timeslices
+   * Starts unlimited manual recording at 6, 8, or 10 Mbps with 1000ms chunk timeslices
    * and live byte/RAM tracking + Screen Wake Lock.
    */
   public startRecording(

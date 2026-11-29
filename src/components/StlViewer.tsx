@@ -10,12 +10,16 @@ import {
   AlertTriangle,
   Grid,
   Box,
+  ArrowUpRight,
 } from 'lucide-react';
 import {
+  JobSummary,
   NormalizedManifest,
+  fetchJobs,
   fetchManifest,
   fetchStlArrayBuffer,
   getStlDownloadUrl,
+  normalizeManifest,
 } from '../lib/api';
 
 export interface StlViewerProps {
@@ -23,6 +27,7 @@ export interface StlViewerProps {
   activeJobId: string | null;
   manifest: NormalizedManifest | null;
   onManifestLoaded?: (manifest: NormalizedManifest) => void;
+  onSelectJob?: (jobId: string | null, manifest?: NormalizedManifest | null) => void;
 }
 
 interface ComputedGeometryStats {
@@ -37,6 +42,7 @@ const StlViewer: React.FC<StlViewerProps> = ({
   activeJobId,
   manifest,
   onManifestLoaded,
+  onSelectJob,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -66,12 +72,26 @@ const StlViewer: React.FC<StlViewerProps> = ({
   } | null>(null);
   const [localManifest, setLocalManifest] = useState<NormalizedManifest | null>(manifest);
   const [geoStats, setGeoStats] = useState<ComputedGeometryStats | null>(null);
+  const [completedJobs, setCompletedJobs] = useState<JobSummary[]>([]);
 
   useEffect(() => {
     if (manifest) {
       setLocalManifest(manifest);
     }
   }, [manifest]);
+
+  // Fetch recent completed jobs so empty state offers 1-click load links
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchJobs(apiBaseUrl, controller.signal)
+      .then((list) => {
+        setCompletedJobs(list.filter((j) => j.stl_ready).slice(0, 3));
+      })
+      .catch(() => {
+        setCompletedJobs([]);
+      });
+    return () => controller.abort();
+  }, [apiBaseUrl]);
 
   const disposeCurrentMesh = useCallback(() => {
     const scene = sceneRef.current;
@@ -296,7 +316,7 @@ const StlViewer: React.FC<StlViewerProps> = ({
     }
   }, [wireframe]);
 
-  // Fetch remote job STL + manifest whenever activeJobId changes (unless local file explicitly loaded)
+  // Fetch remote job STL + manifest whenever activeJobId changes
   useEffect(() => {
     if (!activeJobId) return;
 
@@ -388,95 +408,22 @@ const StlViewer: React.FC<StlViewerProps> = ({
   const displayFaces = localManifest?.faces ?? geoStats?.faces ?? null;
   const displayZMin = localManifest?.z_min_mm ?? geoStats?.zMinMm ?? 0;
   const hasMesh = geoStats !== null;
+  const isWatertightPass = Boolean(
+    localManifest && localManifest.is_watertight && localManifest.printability_gate_passed
+  );
 
   return (
     <div className="h-full w-full flex flex-col bg-[#0C0D0F] overflow-hidden">
-      {/* Top CAD Inspector Toolbar */}
-      <div className="h-[42px] bg-[#131518] border-b border-[#262930] px-3 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0 font-mono text-[11px]">
-          <Box className="w-3.5 h-3.5 text-[#8A909E] shrink-0" />
-          <span className="text-[#ECEEF2] truncate">{sourceLabel}</span>
-        </div>
+      {/* Hidden local STL input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".stl"
+        className="hidden"
+        onChange={(e) => void handleOpenLocalFile(e.target.files?.[0] ?? null)}
+      />
 
-        <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
-          {/* SOLID / WIREFRAME segmented toggle */}
-          <div className="flex items-center bg-[#0C0D0F] border border-[#262930] rounded p-0.5">
-            <button
-              type="button"
-              onClick={() => setWireframe(false)}
-              className={`px-2 py-1 rounded ${
-                !wireframe
-                  ? 'bg-[#1A1D21] text-[#ECEEF2] font-medium'
-                  : 'text-[#8A909E] hover:text-[#ECEEF2]'
-              }`}
-            >
-              SOLID
-            </button>
-            <button
-              type="button"
-              onClick={() => setWireframe(true)}
-              className={`px-2 py-1 rounded flex items-center gap-1 ${
-                wireframe
-                  ? 'bg-[#1A1D21] text-[#ECEEF2] font-medium'
-                  : 'text-[#8A909E] hover:text-[#ECEEF2]'
-              }`}
-            >
-              <Grid className="w-3 h-3" />
-              WIREFRAME
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={!hasMesh}
-            onClick={handleResetView}
-            className="h-[28px] px-2.5 rounded bg-[#0C0D0F] border border-[#262930] text-[#ECEEF2] hover:bg-[#1A1D21] flex items-center gap-1 disabled:opacity-40"
-            title="Reset Camera View"
-          >
-            <RotateCcw className="w-3 h-3 text-[#8A909E]" />
-            <span className="hidden sm:inline">RESET VIEW</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="h-[28px] px-2.5 rounded bg-[#0C0D0F] border border-[#262930] text-[#ECEEF2] hover:bg-[#1A1D21] flex items-center gap-1"
-            title="Open Local .STL File"
-          >
-            <FolderOpen className="w-3 h-3 text-[#8A909E]" />
-            <span className="hidden sm:inline">OPEN .STL</span>
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".stl"
-            className="hidden"
-            onChange={(e) => void handleOpenLocalFile(e.target.files?.[0] ?? null)}
-          />
-
-          {activeJobId && !localFileBuffer ? (
-            <a
-              href={getStlDownloadUrl(apiBaseUrl, activeJobId)}
-              download={localManifest?.stl_filename || `${activeJobId}.stl`}
-              className="h-[28px] px-2.5 rounded bg-[#ECEEF2] hover:bg-white text-[#0C0D0F] font-semibold flex items-center gap-1"
-            >
-              <Download className="w-3 h-3" />
-              <span>DOWNLOAD .STL</span>
-            </a>
-          ) : localFileBuffer ? (
-            <button
-              type="button"
-              onClick={handleDownloadLocal}
-              className="h-[28px] px-2.5 rounded bg-[#ECEEF2] hover:bg-white text-[#0C0D0F] font-semibold flex items-center gap-1"
-            >
-              <Download className="w-3 h-3" />
-              <span>DOWNLOAD .STL</span>
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Center WebGL Viewport */}
+      {/* Full-Bleed WebGL Viewport with Floating CAD HUD Overlays */}
       <div
         className="flex-1 relative overflow-hidden bg-[#0C0D0F]"
         onDragOver={(e) => {
@@ -493,118 +440,266 @@ const StlViewer: React.FC<StlViewerProps> = ({
       >
         <div ref={containerRef} className="w-full h-full" />
 
-        {/* Empty / Drag State Overlay */}
-        {!hasMesh && !loading && !error && (
-          <div className="absolute inset-0 pointer-events-none flex items-center justify-center p-4">
-            <div className="bg-[#131518] border border-[#262930] rounded px-5 py-4 text-center max-w-sm pointer-events-auto space-y-2.5">
-              <div className="font-mono text-xs font-semibold text-[#ECEEF2]">
-                3D CAD INSPECTOR READY
+        {/* Floating HUD Overlays (pointer-events-none wrapper, pointer-events-auto controls) */}
+        <div className="absolute inset-x-0 top-0 p-3 flex items-start justify-between gap-2 pointer-events-none z-20 flex-wrap">
+          {/* Top-Left: Compact Spec Tag + Printability Badge */}
+          <div className="pointer-events-auto flex flex-col gap-1.5 max-w-[260px] sm:max-w-xs">
+            <div className="bg-[#131518] border border-[#262930] rounded px-2.5 py-1.5 flex items-center gap-2 font-mono text-[11px]">
+              <Box className="w-3.5 h-3.5 text-[#F97316] shrink-0" />
+              <span className="text-[#ECEEF2] font-medium tracking-wider truncate uppercase">
+                {sourceLabel}
+              </span>
+              {localManifest ? (
+                isWatertightPass ? (
+                  <span className="px-1.5 py-0.5 rounded bg-[#0C0D0F] border border-[#10B981] text-[#10B981] text-[9px] font-semibold inline-flex items-center gap-1 shrink-0">
+                    <Check className="w-2.5 h-2.5" />
+                    WATERTIGHT PASS
+                  </span>
+                ) : (
+                  <span className="px-1.5 py-0.5 rounded bg-[#0C0D0F] border border-[#F59E0B] text-[#F59E0B] text-[9px] font-semibold inline-flex items-center gap-1 shrink-0">
+                    <AlertTriangle className="w-2.5 h-2.5" />
+                    CHECK MESH
+                  </span>
+                )
+              ) : hasMesh ? (
+                <span className="px-1.5 py-0.5 rounded bg-[#0C0D0F] border border-[#262930] text-[#8A909E] text-[9px] shrink-0">
+                  LOCAL
+                </span>
+              ) : null}
+            </div>
+
+            {hasMesh && !loading && (
+              <div className="pointer-events-none self-start px-2 py-0.5 rounded bg-[#131518] border border-[#262930] font-mono text-[9px] text-[#8A909E] tracking-wider">
+                DRAG: ORBIT · SCROLL: ZOOM · RIGHT-DRAG: PAN
               </div>
-              <p className="text-xs text-[#8A909E] leading-relaxed">
-                Complete a build in the <span className="font-mono text-[#ECEEF2]">BUILD</span> tab or drop any local <code className="font-mono text-[#ECEEF2]">.stl</code> file here to inspect geometry on the Y=0 build plate.
-              </p>
+            )}
+          </div>
+
+          {/* Top-Right: Segmented CAD Toolbar (SOLID | WIREFRAME | RESET | OPEN .STL | DOWNLOAD) */}
+          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end font-mono text-[10px]">
+            <div className="flex items-center bg-[#131518] border border-[#262930] rounded p-0.5">
+              <button
+                type="button"
+                onClick={() => setWireframe(false)}
+                className={`px-2 py-1 rounded transition-colors duration-150 ${
+                  !wireframe
+                    ? 'bg-[#1A1D21] text-[#ECEEF2] font-semibold'
+                    : 'text-[#8A909E] hover:text-[#ECEEF2]'
+                }`}
+              >
+                SOLID
+              </button>
+              <button
+                type="button"
+                onClick={() => setWireframe(true)}
+                className={`px-2 py-1 rounded flex items-center gap-1 transition-colors duration-150 ${
+                  wireframe
+                    ? 'bg-[#1A1D21] text-[#F97316] font-semibold'
+                    : 'text-[#8A909E] hover:text-[#ECEEF2]'
+                }`}
+              >
+                <Grid className="w-3 h-3" />
+                WIREFRAME
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={!hasMesh}
+              onClick={handleResetView}
+              className="h-[30px] px-2.5 rounded bg-[#131518] border border-[#262930] hover:border-[#3B404C] text-[#ECEEF2] flex items-center gap-1 transition-colors duration-150 active:scale-[0.98] disabled:opacity-40"
+              title="Reset Camera View"
+            >
+              <RotateCcw className="w-3 h-3 text-[#8A909E]" />
+              <span className="hidden sm:inline">RESET</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="h-[30px] px-2.5 rounded bg-[#131518] border border-[#262930] hover:border-[#3B404C] text-[#ECEEF2] flex items-center gap-1 transition-colors duration-150 active:scale-[0.98]"
+              title="Open Local .STL File"
+            >
+              <FolderOpen className="w-3 h-3 text-[#F97316]" />
+              <span className="hidden sm:inline">OPEN .STL</span>
+            </button>
+
+            {activeJobId && !localFileBuffer ? (
+              <a
+                href={getStlDownloadUrl(apiBaseUrl, activeJobId)}
+                download={localManifest?.stl_filename || `${activeJobId}.stl`}
+                className="h-[30px] px-2.5 rounded bg-[#ECEEF2] hover:bg-white text-[#0C0D0F] font-semibold flex items-center gap-1 transition-colors duration-150 active:scale-[0.98]"
+              >
+                <Download className="w-3 h-3" />
+                <span>DOWNLOAD</span>
+              </a>
+            ) : localFileBuffer ? (
+              <button
+                type="button"
+                onClick={handleDownloadLocal}
+                className="h-[30px] px-2.5 rounded bg-[#ECEEF2] hover:bg-white text-[#0C0D0F] font-semibold flex items-center gap-1 transition-colors duration-150 active:scale-[0.98]"
+              >
+                <Download className="w-3 h-3" />
+                <span>DOWNLOAD</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Intentional Architectural Empty State over .cad-grid-bg */}
+        {!hasMesh && !loading && !error && (
+          <div className="absolute inset-0 cad-grid-bg flex items-center justify-center p-4 z-10">
+            <div className="relative bg-[#131518] border border-[#262930] rounded p-6 max-w-md w-full space-y-4">
+              {/* 4 Corner L-Brackets */}
+              <span className="pointer-events-none absolute top-0 left-0 w-3.5 h-3.5 border-t-2 border-l-2 border-[#3B404C]" />
+              <span className="pointer-events-none absolute top-0 right-0 w-3.5 h-3.5 border-t-2 border-r-2 border-[#3B404C]" />
+              <span className="pointer-events-none absolute bottom-0 left-0 w-3.5 h-3.5 border-b-2 border-l-2 border-[#3B404C]" />
+              <span className="pointer-events-none absolute bottom-0 right-0 w-3.5 h-3.5 border-b-2 border-r-2 border-[#3B404C]" />
+
+              <div className="space-y-1 text-center">
+                <div className="font-mono text-[10px] text-[#F97316] uppercase tracking-[0.2em]">
+                  03 // CAD GEOMETRY INSPECTOR
+                </div>
+                <h2 className="font-mono text-sm font-semibold text-[#ECEEF2] tracking-wider">
+                  NO MESH MOUNTED ON BUILD PLATE
+                </h2>
+                <p className="text-xs text-[#8A909E] leading-relaxed">
+                  Drop any binary or ASCII <code className="font-mono text-[#ECEEF2]">.stl</code> here to inspect watertightness, dimensions, and Y=0 bed seating.
+                </p>
+              </div>
+
+              {/* 1-Click Local .STL Dropzone Trigger */}
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="px-3 py-1.5 rounded bg-[#ECEEF2] hover:bg-white text-[#0C0D0F] font-mono text-[11px] font-semibold"
+                className="w-full py-3.5 px-4 rounded bg-[#0C0D0F] border border-dashed border-[#3B404C] hover:border-[#F97316] text-[#ECEEF2] font-mono text-xs font-semibold tracking-wider flex items-center justify-center gap-2 transition-colors duration-150 active:scale-[0.98]"
               >
-                OPEN LOCAL .STL
+                <FolderOpen className="w-4 h-4 text-[#F97316]" />
+                <span>OPEN LOCAL .STL</span>
               </button>
+
+              {/* Quick Links to Latest Completed Builds */}
+              {completedJobs.length > 0 && onSelectJob && (
+                <div className="pt-2 border-t border-[#262930] space-y-2">
+                  <div className="font-mono text-[10px] text-[#8A909E] uppercase tracking-widest">
+                    LATEST COMPLETED BUILDS
+                  </div>
+                  <div className="space-y-1.5">
+                    {completedJobs.map((job) => (
+                      <button
+                        key={job.job_id}
+                        type="button"
+                        onClick={() => onSelectJob(job.job_id, normalizeManifest(job.manifest))}
+                        className="w-full px-3 py-2 rounded bg-[#0C0D0F] border border-[#262930] hover:border-[#10B981] flex items-center justify-between gap-2 font-mono text-[11px] text-left transition-colors duration-150 active:scale-[0.98]"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0" />
+                          <span className="text-[#ECEEF2] truncate">{job.filename}</span>
+                        </div>
+                        <span className="text-[10px] text-[#10B981] inline-flex items-center gap-0.5 shrink-0 tabular-nums">
+                          {job.target_length_mm}mm
+                          <ArrowUpRight className="w-3 h-3" />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {/* Drag-over border highlight */}
         {isDragging && (
-          <div className="absolute inset-3 pointer-events-none border-2 border-dashed border-[#ECEEF2] bg-[#0C0D0F]/70 flex items-center justify-center">
-            <span className="font-mono text-xs text-[#ECEEF2] tracking-wider">
-              DROP .STL TO INSPECT
+          <div className="absolute inset-3 pointer-events-none border-2 border-dashed border-[#F97316] bg-[#0C0D0F]/80 flex items-center justify-center z-30">
+            <span className="font-mono text-xs font-semibold text-[#F97316] tracking-[0.2em]">
+              DROP .STL TO MOUNT ON BUILD PLATE
             </span>
           </div>
         )}
 
         {/* Loading Overlay */}
         {loading && (
-          <div className="absolute inset-0 bg-[#0C0D0F]/80 flex items-center justify-center z-20">
-            <div className="bg-[#131518] border border-[#262930] rounded px-4 py-3 font-mono text-xs text-[#ECEEF2]">
-              LOADING & NORMALIZING BINARY .STL...
+          <div className="absolute inset-0 bg-[#0C0D0F]/85 flex items-center justify-center z-30">
+            <div className="bg-[#131518] border border-[#262930] rounded px-4 py-3 font-mono text-xs text-[#ECEEF2] tracking-wider flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-[#F97316] animate-pulse" />
+              <span>LOADING &amp; NORMALIZING BINARY .STL...</span>
             </div>
           </div>
         )}
 
         {/* Error Overlay */}
         {error && (
-          <div className="absolute top-3 left-3 right-3 flex justify-center z-20 pointer-events-none">
+          <div className="absolute top-16 left-3 right-3 flex justify-center z-30 pointer-events-none">
             <div className="bg-[#131518] border border-[#EF4444] rounded px-3 py-2 font-mono text-xs text-[#EF4444] flex items-center gap-2 pointer-events-auto">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{error}</span>
             </div>
           </div>
         )}
-
-        {/* Subtle Orbit Hint */}
-        {hasMesh && !loading && (
-          <div className="absolute top-2.5 left-2.5 pointer-events-none px-2 py-1 rounded bg-[#131518] border border-[#262930] font-mono text-[10px] text-[#8A909E]">
-            DRAG: ORBIT • SCROLL: ZOOM • RIGHT-DRAG: PAN
-          </div>
-        )}
       </div>
 
       {/* Bottom Printability Telemetry Strip */}
-      <footer className="bg-[#131518] border-t border-[#262930] px-3 py-2 shrink-0">
-        <div className="flex items-center justify-between gap-3 flex-wrap font-mono text-[11px] tabular-nums">
-          <div className="flex items-center gap-4 flex-wrap">
-            <div>
-              <span className="text-[#8A909E] mr-1.5">W×D×H:</span>
-              <span className="text-[#ECEEF2]">
-                {displayExtents
-                  ? `${displayExtents[0].toFixed(1)} × ${displayExtents[1].toFixed(1)} × ${displayExtents[2].toFixed(1)} mm`
-                  : '—'}
-              </span>
-            </div>
-
-            <div>
-              <span className="text-[#8A909E] mr-1.5">VOL:</span>
-              <span className="text-[#ECEEF2]">
-                {localManifest ? `${localManifest.volume_cm3.toFixed(2)} cm³` : '—'}
-              </span>
-            </div>
-
-            <div>
-              <span className="text-[#8A909E] mr-1.5">FACES:</span>
-              <span className="text-[#ECEEF2]">
-                {displayFaces !== null ? displayFaces.toLocaleString() : '—'}
-              </span>
-            </div>
-
-            <div>
-              <span className="text-[#8A909E] mr-1.5">Z_MIN:</span>
-              <span className="text-[#ECEEF2]">
-                {hasMesh ? `${displayZMin.toFixed(3)} mm` : '—'}
-              </span>
-            </div>
+      <footer className="bg-[#131518] border-t border-[#262930] px-3 sm:px-4 py-2 shrink-0">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-3 items-center font-mono text-[11px] tabular-nums">
+          <div className="min-w-0">
+            <span className="text-[9px] text-[#8A909E] uppercase tracking-widest block">
+              EXTENTS mm
+            </span>
+            <span className="text-[#ECEEF2] truncate block">
+              {displayExtents
+                ? `${displayExtents[0].toFixed(1)} × ${displayExtents[1].toFixed(1)} × ${displayExtents[2].toFixed(1)}`
+                : '—'}
+            </span>
           </div>
 
-          {/* Printability Status Badge */}
-          <div>
+          <div className="min-w-0">
+            <span className="text-[9px] text-[#8A909E] uppercase tracking-widest block">
+              VOLUME cm³
+            </span>
+            <span className="text-[#ECEEF2] block">
+              {localManifest ? `${localManifest.volume_cm3.toFixed(2)}` : '—'}
+            </span>
+          </div>
+
+          <div className="min-w-0">
+            <span className="text-[9px] text-[#8A909E] uppercase tracking-widest block">
+              TRIANGLES
+            </span>
+            <span className="text-[#ECEEF2] block">
+              {displayFaces !== null ? displayFaces.toLocaleString() : '—'}
+            </span>
+          </div>
+
+          <div className="min-w-0">
+            <span className="text-[9px] text-[#8A909E] uppercase tracking-widest block">
+              Z_MIN
+            </span>
+            <span className="text-[#ECEEF2] block">
+              {hasMesh ? `${displayZMin.toFixed(3)} mm` : '—'}
+            </span>
+          </div>
+
+          <div className="col-span-2 sm:col-span-1 sm:text-right">
+            <span className="text-[9px] text-[#8A909E] uppercase tracking-widest block">
+              STATUS
+            </span>
             {localManifest ? (
-              localManifest.is_watertight && localManifest.printability_gate_passed ? (
-                <span className="px-2 py-0.5 rounded bg-[#0C0D0F] border border-[#10B981] text-[#10B981] text-[10px] font-semibold inline-flex items-center gap-1">
+              isWatertightPass ? (
+                <span className="text-[#10B981] font-semibold inline-flex items-center gap-1">
                   <Check className="w-3 h-3" />
-                  WATERTIGHT PASS
+                  WATERTIGHT
                 </span>
               ) : (
-                <span className="px-2 py-0.5 rounded bg-[#0C0D0F] border border-[#F59E0B] text-[#F59E0B] text-[10px] font-semibold inline-flex items-center gap-1">
+                <span className="text-[#F59E0B] font-semibold inline-flex items-center gap-1">
                   <AlertTriangle className="w-3 h-3" />
                   CHECK MESH
                 </span>
               )
             ) : hasMesh ? (
-              <span className="px-2 py-0.5 rounded bg-[#0C0D0F] border border-[#262930] text-[#8A909E] text-[10px]">
-                LOCAL .STL PREVIEW
-              </span>
+              <span className="text-[#ECEEF2]">LOCAL PREVIEW</span>
             ) : (
-              <span className="text-[10px] text-[#8A909E]">AWAITING MODEL</span>
+              <span className="text-[#8A909E]">AWAITING MODEL</span>
             )}
           </div>
         </div>
@@ -614,4 +709,3 @@ const StlViewer: React.FC<StlViewerProps> = ({
 };
 
 export default StlViewer;
-

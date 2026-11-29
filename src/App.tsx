@@ -23,6 +23,15 @@ function getInitialTab(): AppTab {
   return 'CAPTURE';
 }
 
+function formatCompactGpuTag(health: WorkerHealth | null): string {
+  const base = shortGpuLabel(health?.gpu_name).replace(/\s+READY$/i, '');
+  if (health && typeof health.vram_free_mib === 'number' && health.vram_free_mib > 0) {
+    const freeGb = (health.vram_free_mib / 1024).toFixed(1);
+    return `${base} · ${freeGb}G FREE`;
+  }
+  return base;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(getInitialTab);
   const [apiBaseUrl, setApiBaseUrlState] = useState<string>(() => getApiBaseUrl());
@@ -113,77 +122,107 @@ export function App() {
     []
   );
 
+  const tabs = [
+    { id: 'CAPTURE', index: '01', label: 'CAPTURE' },
+    { id: 'BUILD', index: '02', label: 'BUILD' },
+    { id: 'VIEW', index: '03', label: '3D VIEW' },
+  ] as const;
+
   return (
-    <div className="h-[100dvh] w-full flex flex-col bg-[#0C0D0F] text-[#ECEEF2] overflow-hidden pt-safe pb-safe">
-      {/* Compact Precision Header (h-[48px]) */}
-      <header className="h-[48px] bg-[#131518] border-b border-[#262930] px-2.5 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
-        {/* Left: LOOM Wordmark */}
+    <div className="h-[100dvh] w-full flex flex-col bg-[#0C0D0F] text-[#ECEEF2] overflow-hidden safe-area-shell">
+      {/* Precision Instrument Header (h-[52px]) */}
+      <header className="h-[52px] bg-[#131518] border-b border-[#262930] px-2.5 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30">
+        {/* Left: Wireframe Cube Mark + LOOM Wordmark + CAD // 2DGS Tag */}
         <div className="flex items-center gap-2 shrink-0">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            className="shrink-0"
+          >
+            <path
+              d="M8 1.5L14 4.75V11.25L8 14.5L2 11.25V4.75L8 1.5Z"
+              stroke="#ECEEF2"
+              strokeWidth="1.25"
+              strokeLinejoin="miter"
+            />
+            <path
+              d="M8 8L14 4.75M8 8L2 4.75M8 8V14.5"
+              stroke="#F97316"
+              strokeWidth="1.1"
+            />
+          </svg>
           <span className="font-mono text-xs sm:text-sm font-semibold tracking-[0.22em] text-[#ECEEF2]">
             LOOM
           </span>
+          <span className="hidden md:inline-block font-mono text-[10px] text-[#8A909E] border-l border-[#262930] pl-2.5 tracking-[0.16em]">
+            CAD // 2DGS
+          </span>
         </div>
 
-        {/* Center: 3-Tab Navigation */}
+        {/* Center: Numbered Instrumentation Tabs with 2px Bottom Indicator */}
         <nav
           aria-label="Primary Navigation"
-          className="flex items-center bg-[#0C0D0F] border border-[#262930] rounded p-0.5 font-mono text-[10px] sm:text-[11px]"
+          className="h-full flex items-stretch gap-1 sm:gap-2 font-mono text-[10px] sm:text-[11px]"
         >
-          {(
-            [
-              { id: 'CAPTURE', label: 'CAPTURE' },
-              { id: 'BUILD', label: 'BUILD' },
-              { id: 'VIEW', label: '3D VIEW' },
-            ] as const
-          ).map((tab) => {
+          {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`px-2.5 sm:px-3.5 py-1.5 rounded flex items-center gap-1.5 whitespace-nowrap ${
+                className={`h-full px-2 sm:px-3.5 border-b-2 flex items-center gap-1.5 whitespace-nowrap tracking-wider transition-colors duration-150 ${
                   isActive
-                    ? 'bg-[#1A1D21] text-[#ECEEF2] font-semibold'
-                    : 'text-[#8A909E] hover:text-[#ECEEF2]'
+                    ? 'border-[#F97316] text-[#ECEEF2] font-semibold'
+                    : 'border-transparent text-[#8A909E] hover:text-[#ECEEF2] hover:border-[#3B404C]'
                 }`}
               >
+                <span
+                  className={`tabular-nums text-[9px] sm:text-[10px] ${
+                    isActive ? 'text-[#F97316]' : 'text-[#8A909E]/70'
+                  }`}
+                >
+                  {tab.index}
+                </span>
                 <span>{tab.label}</span>
                 {tab.id === 'VIEW' && activeJobId && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#10B981] shrink-0" />
                 )}
               </button>
             );
           })}
         </nav>
 
-        {/* Right: Mobile QR Handoff (Desktop) + Live Worker Status Pill */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Right: Pair Phone QR (Desktop) + Compact Telemetry Pill */}
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setQrModalOpen(true)}
-            className="hidden lg:flex h-[30px] px-2 rounded bg-[#0C0D0F] border border-[#262930] text-[#8A909E] hover:text-[#ECEEF2] font-mono text-[10px] items-center gap-1"
-            title="Open Mobile Capture QR Code"
+            className="hidden lg:flex h-[32px] px-2.5 rounded bg-[#0C0D0F] border border-[#262930] hover:border-[#3B404C] text-[#8A909E] hover:text-[#ECEEF2] font-mono text-[10px] tracking-wider items-center gap-1.5 transition-colors duration-150 active:scale-[0.98]"
+            title="Pair Smartphone for Mobile Capture"
           >
-            <QrCode className="w-3.5 h-3.5" />
-            <span>MOBILE QR</span>
+            <QrCode className="w-3.5 h-3.5 text-[#F97316]" />
+            <span>PAIR PHONE</span>
           </button>
 
           <button
             type="button"
             onClick={() => setWorkerModalOpen(true)}
-            className="h-[30px] px-2 sm:px-2.5 rounded bg-[#0C0D0F] border border-[#262930] hover:border-[#8A909E] font-mono text-[10px] flex items-center gap-1.5"
+            className="h-[32px] px-2 sm:px-2.5 rounded bg-[#0C0D0F] border border-[#262930] hover:border-[#3B404C] font-mono text-[10px] tabular-nums flex items-center gap-1.5 transition-colors duration-150 active:scale-[0.98]"
             title={`LOOM Worker: ${apiBaseUrl}`}
           >
             <span
-              className="w-2 h-2 rounded-full shrink-0"
+              className={`w-2 h-2 rounded-full shrink-0 ${workerOnline ? 'animate-pulse' : ''}`}
               style={{ backgroundColor: workerOnline ? '#10B981' : '#EF4444' }}
             />
-            <span className="hidden sm:inline text-[#ECEEF2] whitespace-nowrap">
-              {workerOnline ? shortGpuLabel(health?.gpu_name) : 'WORKER OFFLINE'}
+            <span className="hidden sm:inline text-[#ECEEF2] whitespace-nowrap tracking-wide">
+              {workerOnline ? formatCompactGpuTag(health) : 'WORKER OFFLINE'}
             </span>
-            <span className="sm:hidden text-[#ECEEF2]">
-              {workerOnline ? 'GPU' : 'OFFLINE'}
+            <span className="sm:hidden text-[#ECEEF2] tracking-wider">
+              {workerOnline ? 'READY' : 'OFFLINE'}
             </span>
           </button>
         </div>
@@ -217,8 +256,8 @@ export function App() {
         {activeTab === 'VIEW' && (
           <Suspense
             fallback={
-              <div className="h-full w-full flex items-center justify-center bg-[#0C0D0F] font-mono text-xs text-[#8A909E]">
-                INITIALIZING 3D CAD VIEWER...
+              <div className="h-full w-full cad-grid-bg flex items-center justify-center font-mono text-xs text-[#8A909E] tracking-widest">
+                INITIALIZING 3D CAD VIEWPORT...
               </div>
             }
           >
@@ -227,6 +266,7 @@ export function App() {
               activeJobId={activeJobId}
               manifest={activeManifest}
               onManifestLoaded={(m) => setActiveManifest(m)}
+              onSelectJob={handleSelectJob}
             />
           </Suspense>
         )}
@@ -246,7 +286,7 @@ export function App() {
         />
       )}
 
-      {/* Compact Mobile Capture QR Handoff Modal */}
+      {/* Compact Pair Phone QR Handoff Modal */}
       {qrModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-[#0C0D0F]/90 flex items-center justify-center p-4"
@@ -257,13 +297,13 @@ export function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-[#262930] pb-2">
-              <span className="font-mono text-xs font-semibold text-[#ECEEF2]">
-                MOBILE CAPTURE HANDOFF
+              <span className="font-mono text-xs font-semibold tracking-wider text-[#ECEEF2]">
+                PAIR SMARTPHONE
               </span>
               <button
                 type="button"
                 onClick={() => setQrModalOpen(false)}
-                className="w-6 h-6 rounded bg-[#1A1D21] border border-[#262930] flex items-center justify-center text-[#8A909E] hover:text-[#ECEEF2]"
+                className="w-6 h-6 rounded bg-[#1A1D21] border border-[#262930] hover:border-[#3B404C] flex items-center justify-center text-[#8A909E] hover:text-[#ECEEF2] transition-colors duration-150"
                 aria-label="Close QR Modal"
               >
                 <X className="w-3.5 h-3.5" />
@@ -275,7 +315,7 @@ export function App() {
               </div>
             )}
             <p className="font-mono text-[10px] text-[#8A909E] leading-relaxed">
-              Scan on your smartphone to capture a guided 2-ring orbit and send directly to this LOOM GPU Worker.
+              Scan on your smartphone to capture a guided 2-ring orbit and upload directly to this LOOM GPU Worker.
             </p>
           </div>
         </div>
